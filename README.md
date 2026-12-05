@@ -10,8 +10,15 @@ fixed rules, not guessed by a language model.
 - Four pillars (year / month / day / hour) with stems, branches, elements,
   yin-yang, hidden stems and ten gods
 - Day master (日主) and its element
+- Element balance (五行力量: four stems plus weighted hidden stems, month
+  branch doubled) and day-master strength (月令加权的帮身占比, with a
+  得令 / 得地 / 得势 breakdown)
+- Supportive and unfavorable elements (喜用神 / 忌神) by the 扶抑 method
+- Branch relations (地支关系): 六合, 三合, 六冲, 相刑 (三刑 / 自刑) and 六害
 - Nayin, twelve growth stages (十二长生), xun / xunkong
-- Luck pillars (大运) with start age, and yearly pillars (流年)
+- Luck pillars (大运) with start age, and yearly pillars (流年); with
+  `query_year`, the luck-pillar and year branches are compared with the four
+  pillars using the same relation table, plus 岁运并临 / 岁运反吟 flags
 - True solar time correction (optional) and leap-month handling
 
 Ruleset: `bazi-ziping-v1` — year changes at Lichun (立春), month changes at
@@ -89,6 +96,11 @@ medical, legal or financial advice.
 
 确定性四柱八字排盘工具。输入出生日期、时间和性别，输出四柱、藏干、
 十神、日主、大运流年的 JSON，全部按固定规则算出，不是模型现编的。
+另外输出 `wuxing`（五行加权力量、表面个数、缺失五行）、
+`day_master_strength`（月令加权的帮身占比与得令/得地/得势）、`yongshen`
+（扶抑法喜用神与忌神）和 `relations`（四柱地支的六合、三合、六冲、相刑、六害）。
+传 `query_year` 时，`liunian` 里另给大运/流年与四柱的合冲刑害，并标记
+岁运并临、岁运反吟。
 
 ```bash
 pip install -r requirements.txt

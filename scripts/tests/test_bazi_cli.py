@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from bazi_cli import build_output
+from bazi_cli import branch_relations, build_output, suiyun_combination
 
 STEMS = "甲乙丙丁戊己庚辛壬癸"
 BRANCHES = "子丑寅卯辰巳午未申酉戌亥"
@@ -275,3 +275,246 @@ class TestTrueSolarTime:
     def test_dst_warning_follows_location_timezone(self):
         output = _chart("1986-07-01 12:00", location={"timezone": "America/New_York"})
         assert [w for w in output["warnings"] if "夏令时" in w and "Asia/Shanghai" in w] == []
+
+
+class TestWuxing:
+    def test_scores_weight_stems_and_hidden_stems_by_reference(self):
+        # 计分口径：天干各 1，藏干按参考表顺序本气 1 / 中气 0.5 / 余气 0.2，月支加倍
+        rows = dict(re.findall(r"^\| ([子丑寅卯辰巳午未申酉戌亥]) \|.*\| ([甲乙丙丁戊己庚辛壬癸]+) \|$", REFERENCE, re.M))
+        element, stems = "木木火火土土金金水水", "甲乙丙丁戊己庚辛壬癸"
+        output = _chart("1990-05-15 10:00")
+        expected = {e: 0.0 for e in "木火土金水"}
+        for key, pillar in output["pillars"].items():
+            expected[pillar["gan_wuxing"]] += 1
+            factor = 2 if key == "month" else 1
+            for weight, gan in zip((1.0, 0.5, 0.2), rows[pillar["zhi"]]):
+                expected[element[stems.index(gan)]] += weight * factor
+        assert output["wuxing"]["scores"] == {e: round(v, 2) for e, v in expected.items()}
+        assert output["wuxing"]["scores"] == {"木": 0.5, "火": 4.0, "土": 3.0, "金": 4.6, "水": 0.2}
+        assert output["wuxing"]["visible_counts"] == {"木": 0, "火": 3, "土": 1, "金": 4, "水": 0}
+        assert output["wuxing"]["missing"] == []
+
+
+class TestDayMasterStrength:
+    def test_support_ratio_and_verdict(self):
+        output = _chart("1990-05-15 10:00")
+        strength = output["day_master_strength"]
+        assert strength["support_elements"] == ["金", "土"]
+        scores = output["wuxing"]["scores"]
+        assert strength["support_ratio"] == 0.62
+        assert strength["support_ratio"] == round((scores["金"] + scores["土"]) / sum(scores.values()), 2)
+        assert strength["verdict"] == "偏强"
+
+    def test_verdict_tracks_support_ratio(self):
+        rng = random.Random(99)
+        seen = set()
+        for _ in range(150):
+            dt = datetime(1950, 1, 1) + timedelta(minutes=rng.randrange(70 * 365 * 24 * 60))
+            strength = _chart(dt.strftime("%Y-%m-%d %H:%M"))["day_master_strength"]
+            seen.add(strength["verdict"])
+            if strength["verdict"] == "偏强":
+                assert strength["support_ratio"] >= 0.55
+            elif strength["verdict"] == "偏弱":
+                assert strength["support_ratio"] <= 0.45
+            else:
+                assert 0.45 <= strength["support_ratio"] <= 0.55
+        assert seen == {"偏强", "偏弱", "中和"}
+
+    def test_season_and_factors(self):
+        # 庚金生于巳月（火），火克金为死，不得令；地支巳藏庚为根，天干庚辛辛帮身为势
+        strength = _chart("1990-05-15 10:00")["day_master_strength"]
+        assert strength["factors"]["season"] == "死"
+        assert strength["factors"]["de_ling"] is False
+        assert strength["factors"]["de_di"] is True
+        assert [r["pillar"] for r in strength["factors"]["roots"]] == ["month", "time"]
+        assert strength["factors"]["de_shi"] is True
+        assert len(strength["factors"]["supporting_stems"]) == 3
+
+        # 庚金生于酉月为旺，得令；天干只有年干庚帮身，不得势
+        strong = _chart("1970-10-07 01:21")["day_master_strength"]
+        assert strong["factors"]["season"] == "旺"
+        assert strong["factors"]["de_ling"] is True
+        assert strong["factors"]["de_shi"] is False
+        assert strong["verdict"] == "偏强"
+
+    def test_deling_is_one_component_not_a_verdict(self):
+        # 戊戌 戊午 丙子 戊戌：丙火午月得令，但四土泄身、子水克身，仍判偏弱（得令已含在占比里）
+        strength = _chart("1958-06-28 19:32")["day_master_strength"]
+        assert strength["factors"]["de_ling"] is True
+        assert strength["verdict"] == "偏弱"
+        assert strength["support_ratio"] == 0.3
+
+
+class TestYongshen:
+    def test_strong_chart_uses_ke_xie_hao(self):
+        # 1990-05-15：庚金偏强，用官杀（火）> 财（木）> 食伤（水），忌比劫（金）、印（土）
+        assert _chart("1990-05-15 10:00")["yongshen"] == {
+            "method": "扶抑",
+            "strength": "偏强",
+            "directive": "克泄耗",
+            "yongshen": [{"role": "官杀", "element": "火"}, {"role": "财", "element": "木"},
+                         {"role": "食伤", "element": "水"}],
+            "jishen": [{"role": "比劫", "element": "金"}, {"role": "印", "element": "土"}],
+        }
+
+    def test_weak_chart_uses_sheng_fu(self):
+        # 1945-03-14 09:20：乙酉 己卯 壬午 乙巳，壬水偏弱，用印（金）> 比劫（水）
+        yongshen = _chart("1945-03-14 09:20")["yongshen"]
+        assert yongshen["directive"] == "生扶"
+        assert yongshen["yongshen"] == [{"role": "印", "element": "金"}, {"role": "比劫", "element": "水"}]
+        assert yongshen["jishen"] == [{"role": "财", "element": "火"}, {"role": "官杀", "element": "土"},
+                                       {"role": "食伤", "element": "木"}]
+
+    def test_zhonghe_takes_reference_side(self):
+        # 1994-02-12 22:21：甲戌 丙寅 己巳 乙亥，己土中和，按占比所在侧取参考
+        output = _chart("1994-02-12 22:21")
+        assert output["day_master_strength"]["verdict"] == "中和"
+        assert output["yongshen"]["strength"] == "中和"
+        assert output["yongshen"]["directive"] == "生扶"
+
+    def test_yongshen_partitions_elements_and_follows_ratio(self):
+        rng = random.Random(77)
+        for _ in range(60):
+            dt = datetime(1960, 5, 1) + timedelta(days=rng.randrange(60 * 365))
+            output = _chart(dt.strftime("%Y-%m-%d %H:%M"))
+            yongshen, strength = output["yongshen"], output["day_master_strength"]
+            used = [item["element"] for item in yongshen["yongshen"]]
+            avoided = [item["element"] for item in yongshen["jishen"]]
+            assert set(used).isdisjoint(avoided)
+            assert set(used) | set(avoided) == set("木火土金水")
+            assert yongshen["strength"] == strength["verdict"]
+            if yongshen["directive"] == "克泄耗":
+                assert strength["support_ratio"] >= 0.5
+            else:
+                assert strength["support_ratio"] <= 0.5
+
+
+def _branches(year, month, day, time):
+    return list(zip(("year", "month", "day", "time"), (year, month, day, time)))
+
+
+class TestBranchRelations:
+    def test_liuhe(self):
+        relations = branch_relations(_branches("子", "丑", "寅", "辰"))
+        assert relations["liuhe"] == [{"type": "六合", "branches": ["子", "丑"], "pillars": ["year", "month"], "hua": "土"}]
+        assert relations["chong"] == [] and relations["hai"] == [] and relations["xing"] == []
+
+    def test_chong(self):
+        relations = branch_relations(_branches("子", "午", "辰", "戌"))
+        assert [e["branches"] for e in relations["chong"]] == [["子", "午"], ["辰", "戌"]]
+
+    def test_hai(self):
+        relations = branch_relations(_branches("子", "未", "寅", "卯"))
+        assert relations["hai"] == [{"type": "六害", "branches": ["子", "未"], "pillars": ["year", "month"]}]
+
+    def test_sanhe(self):
+        relations = branch_relations(_branches("申", "子", "辰", "午"))
+        assert relations["sanhe"] == [{"type": "三合", "branches": ["申", "子", "辰"], "pillars": ["year", "month", "day"], "hua": "水"}]
+        # 缺一支不算三合
+        assert branch_relations(_branches("申", "子", "寅", "卯"))["sanhe"] == []
+
+    def test_sanxing_reported_once(self):
+        relations = branch_relations(_branches("寅", "巳", "申", "子"))
+        assert relations["xing"] == [{"type": "三刑", "branches": ["寅", "巳", "申"], "pillars": ["year", "month", "day"], "note": "无恩之刑"}]
+        # 寅申仍是六冲，但不再重复报相刑
+        assert [e["branches"] for e in relations["chong"]] == [["寅", "申"]]
+
+    def test_partial_xing_and_self_xing(self):
+        relations = branch_relations(_branches("寅", "巳", "午", "午"))
+        assert {"type": "相刑", "branches": ["寅", "巳"], "pillars": ["year", "month"], "note": "无恩之刑"} in relations["xing"]
+        assert {"type": "相刑", "branches": ["午", "午"], "pillars": ["day", "time"], "note": "自刑"} in relations["xing"]
+
+    def test_hai_matches_reference(self):
+        rows = dict(re.findall(r"^\| ([子丑寅卯辰巳午未申酉戌亥]) \| ([子丑寅卯辰巳午未申酉戌亥]) \|$", REFERENCE, re.M))
+        assert len(rows) == 6
+        for first, second in rows.items():
+            relations = branch_relations(_branches(first, second, "午", "辰"))
+            assert {"type": "六害", "branches": [first, second], "pillars": ["year", "month"]} in relations["hai"], (first, second)
+
+    def test_real_chart_relations(self):
+        # 1970-10-07 01:21：庚戌 乙酉 庚申 丁丑 —— 戌丑恃势之刑、戌酉相害
+        relations = _chart("1970-10-07 01:21")["relations"]
+        assert relations["xing"] == [{"type": "相刑", "branches": ["戌", "丑"], "pillars": ["year", "time"], "note": "恃势之刑"}]
+        assert relations["hai"] == [{"type": "六害", "branches": ["戌", "酉"], "pillars": ["year", "month"]}]
+        # 2012-04-09 15:02：壬辰 甲辰 庚子 甲申 —— 申子辰三合水局
+        assert [e["branches"] for e in _chart("2012-04-09 15:02")["relations"]["sanhe"]] == [["申", "子", "辰"]]
+
+    def test_relations_are_well_formed_on_random_charts(self):
+        rng = random.Random(31)
+        for _ in range(60):
+            dt = datetime(1975, 3, 1) + timedelta(days=rng.randrange(40 * 365))
+            output = _chart(dt.strftime("%Y-%m-%d %H:%M"))
+            relations, pillars = output["relations"], output["pillars"]
+            assert set(relations) == {"liuhe", "sanhe", "chong", "xing", "hai"}
+            for bucket in relations.values():
+                for entry in bucket:
+                    for key, zhi in zip(entry["pillars"], entry["branches"]):
+                        assert pillars[key]["zhi"] == zhi
+            for bucket in ("liuhe", "chong", "hai"):
+                pairs = [tuple(sorted(e["pillars"])) for e in relations[bucket]]
+                assert len(pairs) == len(set(pairs))
+
+
+class TestSuiyunRelations:
+    def test_combination(self):
+        assert suiyun_combination("庚辰", "庚辰") == "岁运并临"
+        # 甲木克戊土、辰戌冲
+        assert suiyun_combination("甲辰", "戊戌") == "岁运反吟"
+        # 丙午与庚辰既不相克也不相冲
+        assert suiyun_combination("庚辰", "丙午") is None
+
+    def test_liunian_relations_use_same_tables(self):
+        # 1990-05-15 + 2026（丙午）：大运甲申，巳申既六合又带无恩之刑，流年午与年支午自刑
+        relations = _chart("1990-05-15 10:00", query_year=2026)["liunian"]["relations"]
+        assert relations["liuhe"] == [
+            {"type": "六合", "branches": ["巳", "申"], "pillars": ["month", "dayun"], "hua": "水"},
+            {"type": "六合", "branches": ["巳", "申"], "pillars": ["time", "dayun"], "hua": "水"},
+        ]
+        assert {"type": "相刑", "branches": ["午", "午"], "pillars": ["year", "liunian"], "note": "自刑"} in relations["xing"]
+        assert relations["sanhe"] == [] and relations["hai"] == []
+
+    def test_combination_absent_is_null(self):
+        # 大运甲申、流年丙午：既非并临也非反吟
+        assert _chart("1990-05-15 10:00", query_year=2026)["liunian"]["combination"] is None
+
+    def test_liunian_relations_only_cover_suiyun(self):
+        for year in (2018, 2026):
+            relations = _chart("1990-05-15 10:00", query_year=year)["liunian"]["relations"]
+            assert set(relations) == {"liuhe", "sanhe", "chong", "xing", "hai"}
+            for bucket in relations.values():
+                for entry in bucket:
+                    assert {"dayun", "liunian"} & set(entry["pillars"]), (year, entry)
+
+    def test_sanhe_across_natal_and_liunian(self):
+        # 2002-03-04 00:00 男，2018（戊戌）大运甲辰：天克地冲为反吟，流年戌与月寅、年午三合火局
+        liunian = _chart("2002-03-04 00:00", "男", query_year=2018)["liunian"]
+        assert (liunian["dayun_ganzhi"], liunian["ganzhi"]) == ("甲辰", "戊戌")
+        assert liunian["combination"] == "岁运反吟"
+        assert liunian["relations"]["sanhe"] == [
+            {"type": "三合", "branches": ["寅", "午", "戌"], "pillars": ["month", "year", "liunian"], "hua": "火"}]
+        assert [e["branches"] for e in liunian["relations"]["chong"]] == [["辰", "戌"]]
+
+    def test_suiyun_binglin_on_real_chart(self):
+        # 同盘 2025：大运乙巳、流年乙巳
+        liunian = _chart("2002-03-04 00:00", "男", query_year=2025)["liunian"]
+        assert liunian["dayun_ganzhi"] == liunian["ganzhi"] == "乙巳"
+        assert liunian["combination"] == "岁运并临"
+
+    def test_prejiaoyun_period_does_not_fake_dayun(self):
+        # 1970-10-07 男，1970 年仍在 period 0（交运前，大运干支为空）
+        liunian = _chart("1970-10-07 01:21", query_year=1970)["liunian"]
+        assert liunian["dayun_ganzhi"] == "乙酉"  # 展示仍按惯例用月柱
+        assert liunian["combination"] is None
+        for bucket in liunian["relations"].values():
+            for entry in bucket:
+                assert "dayun" not in entry["pillars"], entry
+        # 剩下的应只有流年与四柱的真实关系：酉戌六害、丑戌恃势之刑
+        assert [e["pillars"] for e in liunian["relations"]["hai"]] == [["month", "liunian"]]
+        assert [e["pillars"] for e in liunian["relations"]["xing"]] == [["time", "liunian"]]
+
+    def test_natal_relations_stay_natal(self):
+        output = _chart("1970-10-07 01:21", query_year=2026)
+        assert output["relations"]["xing"] and output["relations"]["hai"]
+        for bucket in output["relations"].values():
+            for entry in bucket:
+                assert set(entry["pillars"]) <= {"year", "month", "day", "time"}

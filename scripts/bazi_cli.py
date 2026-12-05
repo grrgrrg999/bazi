@@ -33,6 +33,37 @@ LATE_ZI_RULES = {
 MISSING_TIME = "缺少出生时间：八字时柱需要出生时辰，请先向用户确认"
 JIE_WARNING_HOURS = 24
 PILLAR_KEYS = ("year", "month", "day", "time")
+ZHI = "子丑寅卯辰巳午未申酉戌亥"
+ZHI_WUXING = "水土木木土火火土金金土水"
+ELEMENTS = "木火土金水"
+STEM_ELEMENT = dict(zip(STEMS, STEM_WUXING))
+ZHI_ELEMENT = dict(zip(ZHI, ZHI_WUXING))
+GENERATES = {"木": "火", "火": "土", "土": "金", "金": "水", "水": "木"}
+CONTROLS = {"木": "土", "土": "水", "水": "火", "火": "金", "金": "木"}
+# 藏干按 references/tiangan-dizhi.md 的顺序计分：本气 1、中气 0.5、余气 0.2
+# （lunar_python 的藏干顺序与参考表不同，不能按下标取值）
+HIDDEN_STEMS_BY_ZHI = {"子": "癸", "丑": "己辛癸", "寅": "甲丙戊", "卯": "乙",
+                       "辰": "戊乙癸", "巳": "丙戊庚", "午": "丁己", "未": "己丁乙",
+                       "申": "庚壬戊", "酉": "辛", "戌": "戊辛丁", "亥": "壬甲"}
+HIDDEN_WEIGHTS = (1.0, 0.5, 0.2)
+# 月令为提纲：月支藏干按双倍计，得令通过月支加倍进入判定
+MONTH_WEIGHT = 2.0
+USE_ROLES = {"克泄耗": ("官杀", "财", "食伤"), "生扶": ("印", "比劫")}
+AVOID_ROLES = {"克泄耗": ("比劫", "印"), "生扶": ("财", "官杀", "食伤")}
+
+# 地支关系（rules 见 references/tiangan-dizhi.md）
+LIU_HE = {"子丑": "土", "寅亥": "木", "卯戌": "火", "辰酉": "金", "巳申": "水", "午未": "土"}
+LIU_CHONG = ("子午", "丑未", "寅申", "卯酉", "辰戌", "巳亥")
+LIU_HAI = ("子未", "丑午", "寅巳", "卯辰", "申亥", "酉戌")
+SAN_HE = (("申子辰", "水"), ("亥卯未", "木"), ("寅午戌", "火"), ("巳酉丑", "金"))
+SAN_XING = (("寅巳申", "无恩之刑"), ("丑戌未", "恃势之刑"))
+XING_PAIRS = {"子卯": "无礼之刑", "寅巳": "无恩之刑", "巳申": "无恩之刑", "寅申": "无恩之刑",
+              "丑戌": "恃势之刑", "戌未": "恃势之刑", "丑未": "恃势之刑"}
+SELF_XING = "辰午酉亥"
+LIU_HE_MAP = {frozenset(pair): hua for pair, hua in LIU_HE.items()}
+CHONG_MAP = {frozenset(pair) for pair in LIU_CHONG}
+HAI_MAP = {frozenset(pair) for pair in LIU_HAI}
+XING_MAP = {frozenset(pair): note for pair, note in XING_PAIRS.items()}
 
 
 def normalize_input(payload: dict[str, Any]) -> dict[str, Any]:
@@ -108,6 +139,158 @@ def build_pillar(eight_char: Any, key: str) -> dict[str, Any]:
     }
 
 
+def element_roles(day_element: str) -> dict[str, str]:
+    """十神五组对应的五行：比劫、印、食伤、财、官杀。"""
+    yin = next(element for element in ELEMENTS if GENERATES[element] == day_element)
+    officer = next(element for element in ELEMENTS if CONTROLS[element] == day_element)
+    return {"比劫": day_element, "印": yin, "食伤": GENERATES[day_element],
+            "财": CONTROLS[day_element], "官杀": officer}
+
+
+def pick_yongshen(day_element: str, verdict: str, ratio: float) -> dict[str, Any]:
+    """扶抑法取用：偏强取克泄耗、偏弱取生扶；中和按占比在 0.5 两侧取参考。"""
+    roles = element_roles(day_element)
+    directive = "克泄耗" if ratio > 0.5 else "生扶"
+    return {
+        "method": "扶抑",
+        "strength": verdict,
+        "directive": directive,
+        "yongshen": [{"role": role, "element": roles[role]} for role in USE_ROLES[directive]],
+        "jishen": [{"role": role, "element": roles[role]} for role in AVOID_ROLES[directive]],
+    }
+
+
+def analyze_wuxing(pillars: dict[str, Any], day_master: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """五行力量（天干 1 分 + 藏干本气/中气/余气加权，月支加倍）、日主强弱与扶抑用神。"""
+    scores = {element: 0.0 for element in ELEMENTS}
+    visible = {element: 0 for element in ELEMENTS}
+    for key in PILLAR_KEYS:
+        pillar = pillars[key]
+        scores[pillar["gan_wuxing"]] += 1.0
+        visible[pillar["gan_wuxing"]] += 1
+        visible[pillar["zhi_wuxing"]] += 1
+        multiplier = MONTH_WEIGHT if key == "month" else 1.0
+        for hidden in pillar["hide_gan"]:
+            weight = HIDDEN_WEIGHTS[HIDDEN_STEMS_BY_ZHI[pillar["zhi"]].index(hidden["gan"])] * multiplier
+            scores[STEM_ELEMENT[hidden["gan"]]] += weight
+
+    total = sum(scores.values())
+    me = day_master["wuxing"]
+    yin = next(element for element in ELEMENTS if GENERATES[element] == me)
+    support = scores[me] + scores[yin]
+    ratio = support / total
+
+    month_element = ZHI_ELEMENT[pillars["month"]["zhi"]]
+    if month_element == me:
+        season = "旺"
+    elif GENERATES[month_element] == me:
+        season = "相"
+    elif GENERATES[me] == month_element:
+        season = "休"
+    elif CONTROLS[me] == month_element:
+        season = "囚"
+    else:
+        season = "死"
+
+    roots = [{"pillar": key, "branch": pillars[key]["zhi"]} for key in PILLAR_KEYS
+             if any(STEM_ELEMENT[hidden["gan"]] == me for hidden in pillars[key]["hide_gan"])]
+    supporting_stems = [{"pillar": key, "gan": pillars[key]["gan"]} for key in PILLAR_KEYS
+                        if key != "day" and STEM_ELEMENT[pillars[key]["gan"]] in (me, yin)]
+    verdict = "偏强" if ratio > 0.55 else "偏弱" if ratio < 0.45 else "中和"
+
+    wuxing = {
+        "scores": {element: round(score, 2) for element, score in scores.items()},
+        "visible_counts": visible,
+        # 八个字的表面五行都会计分，所以力量为 0 即八个字与藏干都不见
+        "missing": [element for element in ELEMENTS if scores[element] == 0],
+    }
+    strength = {
+        "verdict": verdict,
+        "support_ratio": round(ratio, 2),
+        "support_elements": [me, yin],
+        "factors": {
+            "season": season,
+            "de_ling": season in ("旺", "相"),
+            "de_di": bool(roots),
+            "roots": roots,
+            "de_shi": len(supporting_stems) >= 2,
+            "supporting_stems": supporting_stems,
+        },
+    }
+    return wuxing, strength, pick_yongshen(me, verdict, ratio)
+
+
+def branch_relations(items: list[tuple[str, str]]) -> dict[str, list[dict[str, Any]]]:
+    """地支两两比较：六合、三合、六冲、相刑（含三刑、自刑）、六害。items 为（位置标签, 地支）。"""
+    present = {zhi for _, zhi in items}
+    result: dict[str, list[dict[str, Any]]] = {"liuhe": [], "sanhe": [], "chong": [], "xing": [], "hai": []}
+
+    def add(bucket: str, kind: str, group: list[tuple[str, str]], **extra: Any) -> None:
+        result[bucket].append({"type": kind, "branches": [zhi for _, zhi in group],
+                               "pillars": [key for key, _ in group], **extra})
+
+    def positions(order: str) -> list[tuple[str, str]]:
+        chosen, used = [], set()
+        for zhi in order:
+            key = next(key for key, value in items if value == zhi and key not in used)
+            used.add(key)
+            chosen.append((key, zhi))
+        return chosen
+
+    full_xing = [combo for combo in SAN_XING if all(zhi in present for zhi in combo[0])]
+    for combo, note in full_xing:
+        add("xing", "三刑", positions(combo), note=note)
+    xing_covered = [frozenset(combo) for combo, _ in full_xing]
+
+    for index, (key_a, zhi_a) in enumerate(items):
+        for key_b, zhi_b in items[index + 1:]:
+            pair = frozenset((zhi_a, zhi_b))
+            group = [(key_a, zhi_a), (key_b, zhi_b)]
+            if pair in LIU_HE_MAP:
+                add("liuhe", "六合", group, hua=LIU_HE_MAP[pair])
+            if pair in CHONG_MAP:
+                add("chong", "六冲", group)
+            if pair in HAI_MAP:
+                add("hai", "六害", group)
+            if zhi_a == zhi_b and zhi_a in SELF_XING:
+                add("xing", "相刑", group, note="自刑")
+            elif zhi_a != zhi_b and pair in XING_MAP and not any(pair < covered for covered in xing_covered):
+                add("xing", "相刑", group, note=XING_MAP[pair])
+
+    for combo, hua in SAN_HE:
+        if all(zhi in present for zhi in combo):
+            add("sanhe", "三合", positions(combo), hua=hua)
+    return result
+
+
+def suiyun_relations(pillars: dict[str, Any], dayun_ganzhi: str | None,
+                     liunian_ganzhi: str) -> dict[str, list[dict[str, Any]]]:
+    """大运支、流年支并入四柱用同一套表比较，只保留涉及大运/流年的条目。
+
+    交运前（大运 index 0）没有真正的大运，dayun_ganzhi 传 None，只比较流年，
+    避免把月柱当大运重复报一遍。
+    """
+    items = [(key, pillars[key]["zhi"]) for key in PILLAR_KEYS]
+    if dayun_ganzhi:
+        items.append(("dayun", dayun_ganzhi[1]))
+    items.append(("liunian", liunian_ganzhi[1]))
+    relations = branch_relations(items)
+    return {bucket: [entry for entry in entries if {"dayun", "liunian"} & set(entry["pillars"])]
+            for bucket, entries in relations.items()}
+
+
+def suiyun_combination(dayun_ganzhi: str | None, liunian_ganzhi: str) -> str | None:
+    """岁运并临（干支相同）或岁运反吟（天干相克且地支六冲）；两者互斥，无大运则为 None。"""
+    if not dayun_ganzhi:
+        return None
+    if dayun_ganzhi == liunian_ganzhi:
+        return "岁运并临"
+    dayun_element, liunian_element = STEM_ELEMENT[dayun_ganzhi[0]], STEM_ELEMENT[liunian_ganzhi[0]]
+    stem_clash = CONTROLS[dayun_element] == liunian_element or CONTROLS[liunian_element] == dayun_element
+    branch_clash = frozenset((dayun_ganzhi[1], liunian_ganzhi[1])) in CHONG_MAP
+    return "岁运反吟" if stem_clash and branch_clash else None
+
+
 def build_output(payload: dict[str, Any]) -> dict[str, Any]:
     info = normalize_input(payload)
     birth = info["birth"]
@@ -150,6 +333,13 @@ def build_output(payload: dict[str, Any]) -> dict[str, Any]:
             "end_year": da_yun.getEndYear(),
         })
 
+    day_master = {
+        "gan": pillars["day"]["gan"],
+        "wuxing": STEM_WUXING[STEMS.index(pillars["day"]["gan"])],
+        "yinyang": pillars["day"]["gan_yinyang"],
+    }
+    wuxing, strength, yongshen = analyze_wuxing(pillars, day_master)
+
     output: dict[str, Any] = {
         "normalized_input": {
             "calendar_type": info["calendar_type"],
@@ -168,18 +358,21 @@ def build_output(payload: dict[str, Any]) -> dict[str, Any]:
             "yun_rule": "阳年男、阴年女顺排，阴年男、阳年女逆排；起运岁数 = 出生至下一个（顺）或上一个（逆）节的天数 ÷ 3（3 天 1 年、1 天 4 个月、1 个时辰 10 天）。",
             "age_rule": "虚岁 = 公历年 − 出生公历年 + 1（lunar_python 口径，立春前出生者比农历虚岁少 1）；交运前以月柱为大运；流年 query_year 为公历年，流年干支取该年立春后的干支。",
             "time_rule": "按真太阳时排盘（经度时差 + 均时差，见 normalized_input.true_solar_time）。" if info["true_solar_time"] else "按输入的民用时间排盘，未做真太阳时校正。",
+            "wuxing_rule": "五行力量 = 四柱天干各 1 + 地支藏干本气 1、中气 0.5、余气 0.2（藏干顺序按 references/tiangan-dizhi.md），月支为提纲，藏干加倍；visible_counts 为八个字表面五行个数，missing 为力量为 0 的五行。帮身 = 比劫（同我）+ 印（生我），verdict 只看月令加权后的帮身占比（> 0.55 偏强、< 0.45 偏弱、其间中和）；得令/得地/得势是同一占比的拆解，其中得令（月令旺相）已通过月支加倍计入判定，其余柱克泄过重时仍可判偏弱，三者不单独另加权重。只讲倾向。",
+            "yongshen_rule": "扶抑法：帮身占比 > 0.5 取克泄耗为用（官杀 > 财 > 食伤）、比劫与印为忌，< 0.5 取生扶为用（印 > 比劫）、财官食伤为忌；中和者按 0.5 两侧取参考。调候（寒暖燥湿）与从格、化格未纳入。",
+            "relation_rule": "地支关系按四柱两两比较，取六合、三合、六冲、相刑（含三刑、自刑）、六害，见 relations；query_year 时把大运支、流年支并入同一套表比较（liunian.relations），并标出岁运并临（大运流年干支相同）与岁运反吟（天干相克且地支六冲），见 liunian.combination（无则为 null）；合化与刑名以 references/tiangan-dizhi.md 为准。",
         },
         "calendar": {
             "lunar_text": f"{lunar.getYearInGanZhi()}年{lunar.getMonthInChinese()}月{lunar.getDayInChinese()} {lunar.getTimeZhi()}时",
             "day_rollover_applied": day_rollover,
             **jie_info,
         },
-        "day_master": {
-            "gan": pillars["day"]["gan"],
-            "wuxing": STEM_WUXING[STEMS.index(pillars["day"]["gan"])],
-            "yinyang": pillars["day"]["gan_yinyang"],
-        },
+        "day_master": day_master,
+        "day_master_strength": strength,
+        "yongshen": yongshen,
+        "wuxing": wuxing,
         "pillars": pillars,
+        "relations": branch_relations([(key, pillars[key]["zhi"]) for key in PILLAR_KEYS]),
         "dayun": {
             "direction": "顺排" if yun.isForward() else "逆排",
             "start": {
@@ -201,11 +394,16 @@ def build_output(payload: dict[str, Any]) -> dict[str, Any]:
         if da_yun is None:
             raise ValueError(f"query_year {query_year} 不在大运范围 {periods[0]['start_year']}-{periods[-1]['end_year']} 内")
         liu_nian = next(n for n in da_yun.getLiuNian() if n.getYear() == query_year)
+        active_dayun = da_yun.getGanZhi()
+        liunian_ganzhi = liu_nian.getGanZhi()
         output["liunian"] = {
             "year": query_year,
-            "ganzhi": liu_nian.getGanZhi(),
+            "ganzhi": liunian_ganzhi,
             "age": liu_nian.getAge(),
-            "dayun_ganzhi": da_yun.getGanZhi() or pillars["month"]["ganzhi"],
+            # 交运前没有真正的大运，展示仍按惯例用月柱
+            "dayun_ganzhi": active_dayun or pillars["month"]["ganzhi"],
+            "relations": suiyun_relations(pillars, active_dayun, liunian_ganzhi),
+            "combination": suiyun_combination(active_dayun, liunian_ganzhi),
         }
     return output
 
